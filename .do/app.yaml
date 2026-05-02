@@ -1,0 +1,28 @@
+name: cipher
+region: nyc
+services:
+  - name: api
+    source_dir: /
+    github:
+      repo: dhruvthebuilder/cipher
+      branch: main
+      deploy_on_push: true
+    build_command: pip install -r requirements.txt
+    run_command: uvicorn server:app --host 0.0.0.0 --port 8080
+    http_port: 8080
+    instance_count: 1
+    instance_size_slug: basic-xxs
+    health_check:
+      http_path: /health
+    envs:
+      - key: CIPHER_SECRET_KEY
+        scope: RUN_TIME
+        type: SECRET
+      - key: DATABASE_URL
+        scope: RUN_TIME
+        value: /var/data/cipher.db
+      - key: ANON_SESSION_DURATION_MINUTES
+        scope: RUN_TIME
+        value: "60"
+    routes:
+      - path: /

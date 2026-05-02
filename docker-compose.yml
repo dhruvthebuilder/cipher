@@ -1,0 +1,14 @@
+version: '3.8'
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./cipher.db:/app/cipher.db
+      - ./client:/app/client
+    environment:
+      - CIPHER_SECRET_KEY=local-dev-secret
+      - DATABASE_URL=cipher.db
+      - ANON_SESSION_DURATION_MINUTES=60
+    command: uvicorn server:app --host 0.0.0.0 --port 8000 --reload
