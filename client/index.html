@@ -940,10 +940,10 @@ function getAvatar(id) {
 // ────────────────────────────────────────────────
 const state = {
   currentUser: null,
-  currentChat: null,   // { chat_id, chat_type, partner_id, partner_username, partner_display_name, partner_avatar_id }
+  currentChat: null,   // { chat_id, chat_type, partner_id, partner_username, partner_display_name, partner_avatar_id, lastSeen, seenIds }
   anonSession: null,   // { session_id, expires_at, partner_vibe, timer_interval }
-  ws: null,
-  pollInterval: null,
+  pollInterval: null,      // anon matchmaking queue poll
+  chatPollInterval: null,  // open-chat messages + anon status poll
   pendingConnectSessionId: null,
   unreadChats: new Set(),
 };
@@ -1200,7 +1200,6 @@ async function doSignup() {
     persistUser({ ...data, public_key });
     showScreen('app');
     loadFeed();
-    connectWS();
   } catch (e) {
     if (errEl) errEl.textContent = e.message;
     if (btn) btn.disabled = false;
@@ -1222,7 +1221,6 @@ async function doLogin() {
     persistUser(data);
     showScreen('app');
     loadFeed();
-    connectWS();
   } catch (e) {
     if(errEl) errEl.textContent = e.message;
   }
@@ -1235,60 +1233,63 @@ function persistUser(data) {
 
 function logout() {
   state.currentUser = null;
-  if (state.ws) { state.ws.close(); state.ws = null; }
+  stopChatPolling();
   clearInterval(state.pollInterval);
   localStorage.removeItem('cipher_user');
   showScreen('landing');
 }
 
 // ────────────────────────────────────────────────
-// WEBSOCKET
+// REALTIME (polling — Vercel's Python runtime can't hold persistent
+// WebSocket connections, so the open chat is refreshed on an interval
+// instead of being pushed to)
 // ────────────────────────────────────────────────
-function connectWS() {
-  if (!state.currentUser) return;
-  const { user_id, token } = state.currentUser;
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/ws/${user_id}?token=${token}`);
-  ws.onopen = () => { state.ws = ws; };
-  ws.onmessage = e => handleWSEvent(JSON.parse(e.data));
-  ws.onclose = () => { state.ws = null; setTimeout(connectWS, 4000); };
-  ws.onerror = () => ws.close();
+function startChatPolling() {
+  stopChatPolling();
+  state.chatPollInterval = setInterval(pollActiveChat, 2500);
 }
 
-function handleWSEvent(event) {
-  switch (event.type) {
-    case 'message':
-      if (state.currentChat?.chat_id === event.chat_id) {
-        appendMessage(event.message, false);
-      } else {
-        state.unreadChats.add(event.chat_id);
-        updateChatsBadge();
+function stopChatPolling() {
+  if (state.chatPollInterval) { clearInterval(state.chatPollInterval); state.chatPollInterval = null; }
+}
+
+async function pollActiveChat() {
+  const chat = state.currentChat;
+  if (!chat || !state.currentUser) return;
+
+  try {
+    const sinceParam = chat.lastSeen ? `?since=${encodeURIComponent(chat.lastSeen)}` : '';
+    const data = await api('GET', `/chat/${chat.chat_id}/messages${sinceParam}`);
+    for (const m of data.messages) {
+      if (chat.seenIds.has(m.id)) continue;
+      chat.seenIds.add(m.id);
+      chat.lastSeen = m.created_at;
+      if (m.sender_id !== state.currentUser.user_id) appendMessage(m, false);
+    }
+  } catch { /* transient network error — next tick retries */ }
+
+  if (chat.chat_type === 'anon') {
+    try {
+      const status = await api('GET', `/anon/${chat.chat_id}/status?user_id=${state.currentUser.user_id}`);
+      if (!status.active && !status.converted_to_direct) {
+        endAnonChatUI(chat.chat_id);
+        return;
       }
-      break;
-    case 'match_found':
-      state.anonSession = { session_id: event.session_id, expires_at: event.expires_at, partner_vibe: event.partner_vibe };
-      clearInterval(state.pollInterval);
-      openAnonChat(event.session_id, event.partner_vibe, event.expires_at);
-      break;
-    case 'session_expired':
-    case 'session_ended':
-      endAnonChatUI(event.session_id);
-      break;
-    case 'connect_request':
-      state.pendingConnectSessionId = event.session_id;
-      showConnectOverlay();
-      break;
-    case 'connect_accepted':
-      hideConnectOverlay();
-      toast('Connected!', 'success');
-      if (state.currentChat?.chat_id === event.session_id) {
-        state.currentChat.chat_id = event.direct_chat_id;
+      if (status.connect_request_from && status.connect_request_from !== state.currentUser.user_id
+          && state.pendingConnectSessionId !== chat.chat_id) {
+        state.pendingConnectSessionId = chat.chat_id;
+        showConnectOverlay();
+      }
+      if (status.converted_to_direct && status.direct_chat_id && state.currentChat?.chat_id === chat.chat_id) {
+        hideConnectOverlay();
+        toast('Connected!', 'success');
+        state.currentChat.chat_id = status.direct_chat_id;
         state.currentChat.chat_type = 'direct';
         clearAnonTimer();
         updateChatHeaderForDirect();
+        loadChats();
       }
-      loadChats();
-      break;
+    } catch { /* transient network error — next tick retries */ }
   }
 }
 
@@ -1593,7 +1594,12 @@ async function loadMessages(chat_id) {
     const data = await api('GET', `/chat/${chat_id}/messages?limit=50`);
     area.innerHTML = '';
     data.messages.forEach(m => appendMessage(m, true));
+    if (state.currentChat) {
+      state.currentChat.seenIds = new Set(data.messages.map(m => m.id));
+      state.currentChat.lastSeen = data.messages.length ? data.messages[data.messages.length - 1].created_at : null;
+    }
     area.scrollTop = area.scrollHeight;
+    startChatPolling();
   } catch (e) {
     area.innerHTML = `<div class="empty-state"><p>Start the conversation.</p></div>`;
   }
@@ -1686,6 +1692,7 @@ function handleChatKey(e) {
 }
 
 function backFromChat() {
+  stopChatPolling();
   state.currentChat = null;
   showScreen('app');
 }
@@ -1700,7 +1707,6 @@ function backFromChat() {
       state.currentUser = JSON.parse(saved);
       showScreen('app');
       loadFeed();
-      connectWS();
     } catch {
       localStorage.removeItem('cipher_user');
     }

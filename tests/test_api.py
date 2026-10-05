@@ -200,3 +200,48 @@ def test_health():
     r = client.get("/health")
     assert r.status_code == 200
     assert r.json()["status"] == "ok"
+
+
+def test_messages_since_excludes_older():
+    uid1, tok1 = _create_user("since_one", "quiet reflective deep thinking books minimal")
+    uid2, _ = _create_user("since_two", "social outgoing energy adventure vibrant people")
+    chat_id = client.post("/direct/create", json={"user1_id": uid1, "user2_id": uid2}, headers=_auth(tok1)).json()["chat_id"]
+
+    client.post(f"/chat/{chat_id}/send", json={"sender_id": uid1, "content": "first message here", "chat_type": "direct"}, headers=_auth(tok1))
+    first_created_at = client.get(f"/chat/{chat_id}/messages", headers=_auth(tok1)).json()["messages"][-1]["created_at"]
+    client.post(f"/chat/{chat_id}/send", json={"sender_id": uid1, "content": "second message here", "chat_type": "direct"}, headers=_auth(tok1))
+
+    r = client.get(f"/chat/{chat_id}/messages?since={first_created_at}", headers=_auth(tok1))
+    assert r.status_code == 200
+    msgs = r.json()["messages"]
+    assert len(msgs) == 1
+    assert msgs[0]["content"] == "second message here"
+
+
+def test_anon_status_round_trip():
+    uid1, tok1 = _create_user("status_intro", "quiet reflective deep thinker who loves books and solitude calm")
+    uid2, tok2 = _create_user("status_extro", "social energy adventure outgoing people lover party fun vibrant")
+
+    client.post("/anon/join-queue", json={"user_id": uid1}, headers=_auth(tok1))
+    data = client.post("/anon/join-queue", json={"user_id": uid2}, headers=_auth(tok2)).json()
+    assert data["status"] == "matched"
+    session_id = data["session_id"]
+
+    status = client.get(f"/anon/{session_id}/status?user_id={uid1}", headers=_auth(tok1)).json()
+    assert status["active"] is True
+    assert status["converted_to_direct"] is False
+    assert status["direct_chat_id"] is None
+
+    client.post(f"/anon/{session_id}/convert", json={"user_id": uid1}, headers=_auth(tok1))
+    convert2 = client.post(f"/anon/{session_id}/convert", json={"user_id": uid2}, headers=_auth(tok2)).json()
+    assert convert2["status"] == "connected"
+
+    status = client.get(f"/anon/{session_id}/status?user_id={uid1}", headers=_auth(tok1)).json()
+    assert status["converted_to_direct"] is True
+    assert status["direct_chat_id"] == convert2["direct_chat_id"]
+
+
+def test_anon_status_not_found():
+    uid, tok = _create_user("status_missing_u", "quiet calm reflective books minimal")
+    r = client.get(f"/anon/no-such-session/status?user_id={uid}", headers=_auth(tok))
+    assert r.status_code == 404

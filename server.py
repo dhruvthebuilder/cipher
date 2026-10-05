@@ -18,9 +18,37 @@ load_dotenv()
 
 # --- Config ---
 SECRET = os.environ.get("CIPHER_SECRET_KEY", "dev-secret-change-in-prod")
-DB_PATH = os.environ.get("DATABASE_URL", "cipher.db")
+DB_URL = os.environ.get("DATABASE_URL", "cipher.db")
+USE_POSTGRES = DB_URL.startswith("postgres://") or DB_URL.startswith("postgresql://")
 ANON_SESSION_MINUTES = int(os.environ.get("ANON_SESSION_DURATION_MINUTES", "60"))
 TESTING = os.environ.get("TESTING", "0") == "1"
+
+if USE_POSTGRES:
+    import psycopg2
+    import psycopg2.extras
+
+    PG_URL = DB_URL.replace("postgres://", "postgresql://", 1)
+
+    class _PGConn:
+        """Wraps a psycopg2 connection so call sites can keep using the
+        sqlite3.Connection-style API (`.execute(sql, params).fetchone()`)."""
+
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, params=()):
+            cur = self._conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+            cur.execute(sql.replace("?", "%s"), params)
+            return cur
+
+        def executescript(self, script):
+            self._conn.cursor().execute(script)
+
+        def commit(self):
+            self._conn.commit()
+
+        def close(self):
+            self._conn.close()
 
 # --- Rate limiter ---
 limiter = Limiter(key_func=get_remote_address)
@@ -33,62 +61,72 @@ def _limit(rate: str):
     return limiter.limit(rate)
 
 # --- DB ---
+# active/converted_to_direct are plain INTEGER (not BOOLEAN) even on Postgres:
+# the app reads/writes them as 0/1 everywhere, and Postgres has no implicit
+# int<->boolean cast, so BOOLEAN would reject those same literals.
+_SCHEMA_SQLITE = """
+    CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        username TEXT UNIQUE NOT NULL,
+        display_name TEXT NOT NULL,
+        vibe TEXT NOT NULL,
+        vibe_type TEXT NOT NULL,
+        avatar_id INTEGER NOT NULL,
+        public_key TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS anon_sessions (
+        id TEXT PRIMARY KEY,
+        user1_id TEXT NOT NULL,
+        user2_id TEXT NOT NULL,
+        started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        expires_at DATETIME NOT NULL,
+        active INTEGER DEFAULT 1,
+        converted_to_direct INTEGER DEFAULT 0,
+        connect_request_from TEXT,
+        FOREIGN KEY(user1_id) REFERENCES users(id),
+        FOREIGN KEY(user2_id) REFERENCES users(id)
+    );
+    CREATE TABLE IF NOT EXISTS direct_chats (
+        id TEXT PRIMARY KEY,
+        user1_id TEXT NOT NULL,
+        user2_id TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(user1_id) REFERENCES users(id),
+        FOREIGN KEY(user2_id) REFERENCES users(id),
+        UNIQUE(user1_id, user2_id)
+    );
+    CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        chat_id TEXT NOT NULL,
+        chat_type TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(sender_id) REFERENCES users(id)
+    );
+    CREATE TABLE IF NOT EXISTS anon_queue (
+        id TEXT PRIMARY KEY,
+        user_id TEXT UNIQUE NOT NULL,
+        vibe_type TEXT NOT NULL,
+        joined_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(user_id) REFERENCES users(id)
+    );
+"""
+
+_SCHEMA_POSTGRES = _SCHEMA_SQLITE.replace("DATETIME", "TIMESTAMP")
+
+
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    if USE_POSTGRES:
+        return _PGConn(psycopg2.connect(PG_URL))
+    conn = sqlite3.connect(DB_URL)
     conn.row_factory = sqlite3.Row
     return conn
 
 def init_db():
     conn = get_db()
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS users (
-            id TEXT PRIMARY KEY,
-            username TEXT UNIQUE NOT NULL,
-            display_name TEXT NOT NULL,
-            vibe TEXT NOT NULL,
-            vibe_type TEXT NOT NULL,
-            avatar_id INTEGER NOT NULL,
-            public_key TEXT NOT NULL,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS anon_sessions (
-            id TEXT PRIMARY KEY,
-            user1_id TEXT NOT NULL,
-            user2_id TEXT NOT NULL,
-            started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            expires_at DATETIME NOT NULL,
-            active BOOLEAN DEFAULT 1,
-            converted_to_direct BOOLEAN DEFAULT 0,
-            connect_request_from TEXT,
-            FOREIGN KEY(user1_id) REFERENCES users(id),
-            FOREIGN KEY(user2_id) REFERENCES users(id)
-        );
-        CREATE TABLE IF NOT EXISTS direct_chats (
-            id TEXT PRIMARY KEY,
-            user1_id TEXT NOT NULL,
-            user2_id TEXT NOT NULL,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(user1_id) REFERENCES users(id),
-            FOREIGN KEY(user2_id) REFERENCES users(id),
-            UNIQUE(user1_id, user2_id)
-        );
-        CREATE TABLE IF NOT EXISTS messages (
-            id TEXT PRIMARY KEY,
-            chat_id TEXT NOT NULL,
-            chat_type TEXT NOT NULL,
-            sender_id TEXT NOT NULL,
-            content TEXT NOT NULL,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(sender_id) REFERENCES users(id)
-        );
-        CREATE TABLE IF NOT EXISTS anon_queue (
-            id TEXT PRIMARY KEY,
-            user_id TEXT UNIQUE NOT NULL,
-            vibe_type TEXT NOT NULL,
-            joined_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY(user_id) REFERENCES users(id)
-        );
-    """)
+    conn.executescript(_SCHEMA_POSTGRES if USE_POSTGRES else _SCHEMA_SQLITE)
     conn.commit()
     conn.close()
 
@@ -361,6 +399,31 @@ def check_match(user_id: str, auth: dict = Depends(require_auth)):
         "partner_vibe": partner["vibe"],
     }
 
+@app.get("/anon/{session_id}/status")
+def anon_status(session_id: str, user_id: str, auth: dict = Depends(require_auth)):
+    """Polled by clients in place of the 'session_ended'/'connect_request'/'connect_accepted'
+    WebSocket pushes, which Vercel's Python runtime cannot deliver."""
+    db = get_db()
+    session = db.execute("SELECT * FROM anon_sessions WHERE id=?", (session_id,)).fetchone()
+    if not session:
+        db.close()
+        raise HTTPException(404, "session not found")
+    partner_id = session["user2_id"] if session["user1_id"] == user_id else session["user1_id"]
+    direct_chat_id = None
+    if session["converted_to_direct"]:
+        u1, u2 = sorted([user_id, partner_id])
+        row = db.execute(
+            "SELECT id FROM direct_chats WHERE user1_id=? AND user2_id=?", (u1, u2)
+        ).fetchone()
+        direct_chat_id = row["id"] if row else None
+    db.close()
+    return {
+        "active": bool(session["active"]),
+        "connect_request_from": session["connect_request_from"],
+        "converted_to_direct": bool(session["converted_to_direct"]),
+        "direct_chat_id": direct_chat_id,
+    }
+
 @app.post("/anon/{session_id}/end")
 async def end_anon_session(session_id: str, body: dict, auth: dict = Depends(require_auth)):
     user_id = body.get("user_id")
@@ -483,12 +546,18 @@ async def send_message(request: Request, chat_id: str, req: SendMessageRequest, 
     return {"message_id": msg_id, "created_at": now}
 
 @app.get("/chat/{chat_id}/messages")
-def get_messages(chat_id: str, limit: int = 50, offset: int = 0, auth: dict = Depends(require_auth)):
+def get_messages(chat_id: str, limit: int = 50, offset: int = 0, since: Optional[str] = None, auth: dict = Depends(require_auth)):
     db = get_db()
-    msgs = db.execute(
-        "SELECT * FROM messages WHERE chat_id=? ORDER BY created_at ASC LIMIT ? OFFSET ?",
-        (chat_id, limit, offset),
-    ).fetchall()
+    if since:
+        msgs = db.execute(
+            "SELECT * FROM messages WHERE chat_id=? AND created_at > ? ORDER BY created_at ASC LIMIT ?",
+            (chat_id, since, limit),
+        ).fetchall()
+    else:
+        msgs = db.execute(
+            "SELECT * FROM messages WHERE chat_id=? ORDER BY created_at ASC LIMIT ? OFFSET ?",
+            (chat_id, limit, offset),
+        ).fetchall()
     db.close()
     return {"messages": [dict(m) for m in msgs]}
 
